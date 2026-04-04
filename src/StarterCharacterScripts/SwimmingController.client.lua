@@ -1,11 +1,10 @@
 -- SwimmingController.client.lua
--- Mejora el movimiento bajo el agua: nado fluido, física de buceo
--- Coloca en: StarterCharacterScripts/SwimmingController
+-- Movimiento bajo el agua: flotabilidad neutra, buceo, límites de profundidad.
+-- Coloca en: StarterPlayer → StarterCharacterScripts → renombrar a "SwimmingController"
 
-local Players          = game:GetService("Players")
-local UserInputService = game:GetService("UserInputService")
-local RunService       = game:GetService("RunService")
-local TweenService     = game:GetService("TweenService")
+local Players           = game:GetService("Players")
+local UserInputService  = game:GetService("UserInputService")
+local RunService        = game:GetService("RunService")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
 
 local GameConfig = require(ReplicatedStorage:WaitForChild("GameConfig"))
@@ -16,122 +15,120 @@ local humanoid  = character:WaitForChild("Humanoid")
 local rootPart  = character:WaitForChild("HumanoidRootPart")
 local camera    = workspace.CurrentCamera
 
-local WATER_Y   = GameConfig.World.WaterSurface
-local SWIM_SPEED = 18
-local NORMAL_SPEED = 16
-local DIVE_FORCE  = -30
-local RISE_FORCE  = 25
+local WATER_Y       = GameConfig.World.WaterSurface   -- 0
+local SWIM_SPEED    = 18
+local NORMAL_SPEED  = 16
+local DIVE_FORCE    = -50   -- N, hacia abajo
+local RISE_FORCE    = 65    -- N, hacia arriba
+local NEUTRAL_BUOY  = 0.35  -- fracción de la gravedad que se compensa
 
 -- ══════════════════════════════════════════
---  CONFIGURACIÓN DEL HUMANOID
+--  CONFIGURACIÓN INICIAL DEL HUMANOID
 -- ══════════════════════════════════════════
 
-humanoid.WalkSpeed     = NORMAL_SPEED
-humanoid.JumpPower     = 50
-humanoid.AutoRotate    = true
+humanoid.WalkSpeed  = NORMAL_SPEED
+humanoid.JumpPower  = 50
+humanoid.AutoRotate = true
+
+-- ══════════════════════════════════════════
+--  ATTACHMENT Y VECTORFORCE
+--  FIX: usar FindFirstChild + fallback; eliminar LinearVelocity inútil
+-- ══════════════════════════════════════════
+
+local rootAttachment = rootPart:FindFirstChild("RootAttachment")
+if not rootAttachment then
+	rootAttachment = Instance.new("Attachment")
+	rootAttachment.Name   = "RootAttachment"
+	rootAttachment.Parent = rootPart
+end
+
+local bodyForce = Instance.new("VectorForce")
+bodyForce.Force       = Vector3.new(0, 0, 0)
+bodyForce.RelativeTo  = Enum.ActuatorRelativeTo.World
+bodyForce.Attachment0 = rootAttachment
+bodyForce.Parent      = rootPart
 
 -- ══════════════════════════════════════════
 --  ESTADO
 -- ══════════════════════════════════════════
 
-local isUnderwater = false
-local isSwimming   = false
-local swimVelocity = Instance.new("LinearVelocity")
-swimVelocity.MaxForce    = 0
-swimVelocity.Attachment0 = rootPart:WaitForChild("RootAttachment") or (function()
-	local att = Instance.new("Attachment")
-	att.Parent = rootPart
-	return att
-end)()
-swimVelocity.Parent = rootPart
-
--- Fuerza para flotar/hundirse
-local bodyForce = Instance.new("VectorForce")
-bodyForce.Force       = Vector3.new(0, 0, 0)
-bodyForce.RelativeTo  = Enum.ActuatorRelativeTo.World
-bodyForce.Attachment0 = swimVelocity.Attachment0
-bodyForce.Parent      = rootPart
-
--- ══════════════════════════════════════════
---  DETECCIÓN AGUA / SUPERFICIE
--- ══════════════════════════════════════════
-
+local isUnderwater   = false
 local lastUnderwater = false
 
-RunService.Heartbeat:Connect(function(dt)
+-- ══════════════════════════════════════════
+--  LOOP PRINCIPAL
+-- ══════════════════════════════════════════
+
+RunService.Heartbeat:Connect(function()
+	if not rootPart.Parent then return end
+
 	local pos = rootPart.Position
 	isUnderwater = pos.Y < WATER_Y
 
-	-- Transición al agua
+	-- ── Transición agua ↔ superficie ──
 	if isUnderwater ~= lastUnderwater then
 		if isUnderwater then
-			-- Entrar al agua
 			humanoid.WalkSpeed = SWIM_SPEED
-			humanoid.JumpPower = 0  -- no saltar bajo el agua
-			isSwimming = true
+			humanoid.JumpPower = 0
 		else
-			-- Salir del agua
 			humanoid.WalkSpeed = NORMAL_SPEED
 			humanoid.JumpPower = 50
-			isSwimming = false
-			bodyForce.Force = Vector3.new(0, 0, 0)
+			bodyForce.Force    = Vector3.new(0, 0, 0)
 		end
 		lastUnderwater = isUnderwater
 	end
 
 	if not isUnderwater then return end
 
-	-- ── NATACIÓN 3D ──
-	-- El jugador puede nadar hacia donde apunta la cámara
-	local camDir = camera.CFrame.LookVector
+	-- ── FIX: obtener masa real del personaje ──
+	local mass = character:GetMass()
+	if mass == 0 then mass = 15 end   -- fallback seguro
 
-	-- Teclas de buceo
+	-- ── Teclas de buceo ──
 	local goDown = UserInputService:IsKeyDown(Enum.KeyCode.LeftControl)
-		or UserInputService:IsKeyDown(Enum.KeyCode.S) and UserInputService:IsKeyDown(Enum.KeyCode.LeftShift)
-	local goUp   = UserInputService:IsKeyDown(Enum.KeyCode.Space)
-		or UserInputService:IsKeyDown(Enum.KeyCode.W) and UserInputService:IsKeyDown(Enum.KeyCode.LeftShift)
+		or (UserInputService:IsKeyDown(Enum.KeyCode.S)
+		    and UserInputService:IsKeyDown(Enum.KeyCode.LeftShift))
 
-	local verticalForce = 0
+	local goUp = UserInputService:IsKeyDown(Enum.KeyCode.Space)
+		or (UserInputService:IsKeyDown(Enum.KeyCode.W)
+		    and UserInputService:IsKeyDown(Enum.KeyCode.LeftShift))
+
+	local vertForce
 	if goDown then
-		verticalForce = DIVE_FORCE * humanoid.MassWeight
+		vertForce = DIVE_FORCE * mass
 	elseif goUp then
-		verticalForce = RISE_FORCE * humanoid.MassWeight
+		vertForce = RISE_FORCE * mass
 	else
-		-- Flotabilidad neutra (compensar gravedad a medias)
-		verticalForce = workspace.Gravity * 0.3 * humanoid.MassWeight
+		-- Flotabilidad neutra: compensa parcialmente la gravedad
+		vertForce = workspace.Gravity * NEUTRAL_BUOY * mass
 	end
 
-	bodyForce.Force = Vector3.new(0, verticalForce, 0)
+	-- Límite inferior (fondo del mar)
+	if pos.Y < GameConfig.Brainrots.MaxDepth - 5 then
+		vertForce = workspace.Gravity * 2 * mass   -- empuja hacia arriba
+	end
 
-	-- Orientar personaje en dirección de la cámara cuando se mueve
+	bodyForce.Force = Vector3.new(0, vertForce, 0)
+
+	-- ── Orientar personaje en dirección de movimiento horizontal ──
 	local moveDir = humanoid.MoveDirection
 	if moveDir.Magnitude > 0.1 then
-		local targetCFrame = CFrame.lookAt(pos, pos + Vector3.new(moveDir.X, 0, moveDir.Z))
-		rootPart.CFrame = rootPart.CFrame:Lerp(targetCFrame, 0.1)
-	end
-
-	-- Límite de profundidad (el fondo)
-	if pos.Y < GameConfig.Brainrots.MaxDepth - 5 then
-		bodyForce.Force = Vector3.new(0, workspace.Gravity * 2 * humanoid.MassWeight, 0)
+		local flatDir = Vector3.new(moveDir.X, 0, moveDir.Z)
+		if flatDir.Magnitude > 0.05 then
+			local targetCF = CFrame.lookAt(pos, pos + flatDir)
+			rootPart.CFrame = rootPart.CFrame:Lerp(targetCF, 0.12)
+		end
 	end
 end)
 
 -- ══════════════════════════════════════════
---  ANIMACIÓN DE BUCEO
--- (usa la animación de natación por defecto de Roblox si existe)
+--  ESTADO DE HUMANOID BAJO EL AGUA
 -- ══════════════════════════════════════════
 
--- Aplicar estado de natación al humanoid
-humanoid.StateChanged:Connect(function(old, new)
+humanoid.StateChanged:Connect(function(_, new)
 	if isUnderwater then
 		if new == Enum.HumanoidStateType.Jumping then
 			humanoid:ChangeState(Enum.HumanoidStateType.Swimming)
 		end
 	end
-end)
-
--- Buceo con rueda del ratón o pulsando teclas
-UserInputService.InputBegan:Connect(function(input, gp)
-	if gp then return end
-	if not isUnderwater then return end
 end)
